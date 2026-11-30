@@ -14,11 +14,12 @@ fun main(args: Array<String>) {
     val fans = rank("newfans")
     verify("男频九榜且女频八榜", C.QIDIAN_BOARDS.size == 9 && C.QIDIAN_FEMALE_BOARDS.size == 8 &&
         C.qidianBoard("collectlist") == "collect")
-    verify("全站加十四分类", C.qidianCategories(read).size == 15)
+    verify("全站加十五分类", C.qidianCategories(read).size == 16)
     verify("书友分类相同", C.qidianCategories(fans) == C.qidianCategories(read))
     verify("书友周月", C.qidianPeriods(fans).map { it.path } == listOf("3", "2"))
     verify("阅读无周期", C.qidianPeriods(read).isEmpty())
-    verify("其他榜不暴露猜测分类", C.qidianCategories(rank("rec")).size == 1)
+    verify("九榜都暴露分类", C.qidianCategories(rank("rec")).size == 16)
+    verify("短篇在表里", C.qidianCategories(read).any { it.id == 20076 })
     verify("女频不误用男分类", C.qidianCategories(rank("readindex", C.Gender.FEMALE)).size == 1)
     verify("阅读全站路径", S.qidianUrl(read) == "https://m.qidian.com/rank/readindex/catid-1/")
     verify("玄幻分类不是 catid-21", S.qidianUrl(read, C.QidianFilter(21)).endsWith("/catid21/"))
@@ -27,7 +28,8 @@ fun main(args: Array<String>) {
     verify("女频独立域名", S.qidianUrl(rank("readindex", C.Gender.FEMALE)) == "https://m.qdmm.com/rank/readindex/")
     rejects("阅读不支持月榜") { S.qidianUrl(read, C.QidianFilter(period = C.QidianPeriod.MONTH)) }
     rejects("未知分类拒绝") { S.qidianUrl(fans, C.QidianFilter(999)) }
-    rejects("未确认榜分类拒绝") { S.qidianUrl(rank("newbook"), C.QidianFilter(21)) }
+    verify("新书榜分类可用", S.qidianUrl(rank("newbook"), C.QidianFilter(21)).endsWith("/newbook/catid21/"))
+    verify("推荐榜分类可用", S.qidianUrl(rank("rec"), C.QidianFilter(20076)).endsWith("/rec/catid20076/"))
     rejects("不伪造分页") { S.fetch(read, "male", 2) }
     verify("男频九榜", C.select(C.BUILTIN, C.Site.QIDIAN, C.Gender.MALE).size == 9)
     verify("女频八榜", C.select(C.BUILTIN, C.Site.QIDIAN, C.Gender.FEMALE).size == 8)

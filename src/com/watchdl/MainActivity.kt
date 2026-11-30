@@ -150,6 +150,8 @@ class MainActivity : Activity() {
 
     /** 切屏统一入口。换屏就意味着上一屏的后台任务全部作废。 */
     internal fun setScreen(next: Screen) {
+        // 切屏后书架/作业/阅读记录都可能变了，身份缓存不能跨屏复用。
+        knownBooksCache = null
         val leavingShelfLoading = shelfBookLoading
         // 加载标记要留给「真正离开占位详情页」的那一次 setScreen 消费。
         // 以前在这里无条件清零，而占位页转正文走的是同身份早退
@@ -607,13 +609,30 @@ class MainActivity : Activity() {
         return readerProgressTag(info)
     }
 
-    private val migratedProgressTags = java.util.IdentityHashMap<BookInfo, String>()
+    /**
+     * [knownReadingBooks] 的一次性缓存。
+     *
+     * 不缓存时，书架上每本书首次查进度都重扫一遍书库、书架和全部下载作业，
+     * 每个作业还要 `Downloader.restoreLight` 读一个文件。冷启动卡就卡在这里。
+     * 切屏即作废（见 [setScreen]），不会把新收藏/新下载漏在外面。
+     */
+    private var knownBooksCache: List<BookInfo>? = null
+
+    /**
+     * 已处理过的进度键。
+     *
+     * 以前是 `IdentityHashMap<BookInfo, String>`：`readTime(BookInfo(...))` 每次都 new 一个实例，
+     * 身份永不命中，缓存等于没写。书架上 50 本书、排序比较 n log n 次，就变成几十次
+     * 重复的 `knownReadingBooks()`，每次又逐本 `Downloader.restoreLight` 读文件。
+     * 键换成 [progressKey] 的字符串后，同地址同身份才能命中。
+     */
+    private val migratedProgressTags = HashSet<String>()
 
     private fun readerProgressTag(info: BookInfo): String {
-        migratedProgressTags[info]?.let { return it }
         val tag = progressKey(info)
+        if (tag in migratedProgressTags) return tag
         if (migratedProgressTags.size >= 64) migratedProgressTags.clear()
-        migratedProgressTags[info] = tag
+        migratedProgressTags.add(tag)
         val prefs = getSharedPreferences("reader", MODE_PRIVATE)
         if (prefs.getBoolean("migrated_$tag", false)) return tag
         val editor = prefs.edit().putBoolean("migrated_$tag", true)
@@ -643,6 +662,7 @@ class MainActivity : Activity() {
 
     /** 阅读身份来源不依赖进度读取，避免迁移递归。 */
     internal fun knownReadingBooks(): List<BookInfo> {
+        knownBooksCache?.let { return it }
         val current = when (val s = screen) {
             is Screen.Reader -> s.info
             is Screen.Toc -> s.info
@@ -652,12 +672,14 @@ class MainActivity : Activity() {
             is Screen.Marks -> s.info
             else -> null
         }
-        return readingBookStore().books().map { it.info } + shelfStore().books().map { it.info } +
+        val list = readingBookStore().books().map { it.info } + shelfStore().books().map { it.info } +
             jobsStore().listBooks().mapNotNull { id ->
                 runCatching { Downloader.restoreLight(jobsStore(), id) }.getOrNull()?.let {
                     BookInfo(it.bookId, it.name, it.author, it.chapters)
                 }
             } + listOfNotNull(current)
+        knownBooksCache = list
+        return list
     }
 
     /** 历史包袱：分节版本用过 `章号 * 1000 + 节号`，只用来识别并还原旧值。 */
@@ -779,7 +801,13 @@ class MainActivity : Activity() {
         DevLog.file = File(filesDir, "dev.log")
         BookmarkStore.file = File(filesDir, "bookmarks.json")
         ReplaceRuleStore.file = File(filesDir, "replace.json")
-        DevLog.setEnabled(getSharedPreferences("reader", MODE_PRIVATE).getBoolean("devlog", false))
+        // 冷启动慢这类问题，报上来时日志必须已经是记着的。让人先开开关再重启复现，
+        // 等于把问题多制造一次。默认开；升级用户旧偏好里存着 false，用一次性标记强制开一次。
+        val readerPrefs = getSharedPreferences("reader", MODE_PRIVATE)
+        if (!readerPrefs.getBoolean("devlogDefaultOn", false)) {
+            readerPrefs.edit().putBoolean("devlog", true).putBoolean("devlogDefaultOn", true).apply()
+        }
+        DevLog.setEnabled(readerPrefs.getBoolean("devlog", false))
         // 幂等；无论开关开没开都挂上（崩溃现场是开关来不及开的那类问题），
         // 关着时只多一行 logcat。
         DevLog.installCrashHandler()
@@ -788,6 +816,16 @@ class MainActivity : Activity() {
         if (DevLog.enabled) watchFrames()
         root = Widgets.screenRoot(this)
         setContentView(root)
+        // 启动本身与点书是两段账：先记「进程到 onCreate」与「进程到首帧」，
+        // 否则用户说「慢」时分不清是启动慢还是点书慢。
+        runCatching {
+            val since = android.os.SystemClock.uptimeMillis() - android.os.Process.getStartUptimeMillis()
+            DevLog.log("Start", "进程→onCreate ${since}ms")
+            root.post {
+                val f = android.os.SystemClock.uptimeMillis() - android.os.Process.getStartUptimeMillis()
+                DevLog.log("Start", "进程→首帧 ${f}ms")
+            }
+        }
         runCatching { ensureShelfMigration() }
             .onFailure { toast("收藏迁移失败：${it.message}") }
         cleanDirtyJobs()

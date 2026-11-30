@@ -142,17 +142,29 @@ object RankConfig {
         val categoryId: Int = -1,
         val period: QidianPeriod = QidianPeriod.WEEK,
     )
-    /** 阅读、书友榜实际给出的男频分类。ID 不是显示顺序。 */
+    /**
+     * 男频分类。ID 不是显示顺序。
+     *
+     * 来源：`https://m.qidian.com/category/` 的 SSR（`pageProps.pageData.info[]`），
+     * 与九榜页面里的 `filters[catId]` 逐项对齐，不是猜的。
+     *
+     * 2026-11-30 实测：九个男频榜的 `filters` **全部**带这 15 项，且
+     * `/rank/{board}/catid{id}/` 对 readindex / yuepiao / hotsales / rec 都返回该分类的书。
+     * 旧版只对 readindex / newfans 开放，是过度保守。
+     *
+     * 女频分类在 `m.qdmm.com`，该域被腾讯 WAF 全站拦（202 + probe.js），拿不到 ID 表，
+     * 所以女频仍只给「全站」。
+     */
     val QIDIAN_CATEGORIES = listOf(
         QidianCategory(-1, "全站"), QidianCategory(21, "玄幻"), QidianCategory(1, "奇幻"),
         QidianCategory(2, "武侠"), QidianCategory(22, "仙侠"), QidianCategory(4, "都市"),
         QidianCategory(15, "现实"), QidianCategory(6, "军事"), QidianCategory(5, "历史"),
         QidianCategory(7, "游戏"), QidianCategory(8, "体育"), QidianCategory(9, "科幻"),
         QidianCategory(10, "悬疑灵异"), QidianCategory(20109, "诸天无限"), QidianCategory(12, "轻小说"),
+        QidianCategory(20076, "短篇"),
     )
     fun qidianCategories(rank: Rank): List<QidianCategory> =
-        if (rank.kind == Kind.QIDIAN && rank.gender == Gender.MALE &&
-            qidianBoard(rank.board) in listOf("readindex", "newfans")) QIDIAN_CATEGORIES
+        if (rank.kind == Kind.QIDIAN && rank.gender == Gender.MALE) QIDIAN_CATEGORIES
         else listOf(QIDIAN_CATEGORIES.first())
 
     fun qidianPeriods(rank: Rank): List<QidianPeriod> =
@@ -215,8 +227,9 @@ object RankConfig {
      * v4：起点改为官网九榜与真实页面筛选。v3 的旧五榜缓存不可覆盖新清单。
      * v5：番茄女频补齐到 18 类；起点女频改八榜（加收藏/免费，去签约/新书/新人）。
      * v4 的设备缓存里女频还是男频榜表，必须被内置表顶掉。
+     * v6：起点男频分类放开到全部九榜并补「短篇」；番茄分类榜改走接口取 200 条。
      */
-    const val BUILTIN_VERSION = 5
+    const val BUILTIN_VERSION = 6
 
     /**
      * 取配置的候选地址。与 [CloudSource.MIRRORS] 同一套 —— 镜像顺序只维护一处。

@@ -17,6 +17,9 @@ object RankSource {
 
     private const val FQ_HOST = "https://fanqienovel.com"
 
+    /** 番茄分类榜单次条数。实测 `limit=200` 服务端接受，再大没意义。 */
+    private const val FQ_RANK_LIMIT = 200
+
     /** 起点榜单代号。2026-10-24 逐个实测，其余代号一律 404。 */
     val QIDIAN_BOARDS = RankConfig.QIDIAN_BOARDS
 
@@ -58,21 +61,71 @@ object RankSource {
 
     // ── 番茄分类榜 ─────────────────────────────────────
     /**
-     * 番茄分类榜：男频/女频 × 阅读榜/新书榜 × 分类，各 10 本，不可翻页。
+     * 番茄分类榜：男频/女频 × 阅读榜 × 分类。
      *
-     * 10 条是服务端上限：SSR 里只有 `book_list` 一个数组，`?page=`、`?pageNum=`
-     * 均返回同一批书。想要更多只能换榜（同分类的阅读/新书两份加起来 20 本）。
+     * **2026-11-30 更正**：旧注释说 `/api/rank/category/list` 要登录态、恒返空 ——
+     * 错在参数不全。带齐 `app_id=2503&rank_list_type=3&rankMold=1&rank_version=<当前小时秒>`
+     * 后单类可拿 200 条（offset 0/100/200 三段 bookId 无重叠，实测 208 条）。
      *
-     * **必须走页面 SSR，不要碰 `/api/rank/category/list`** —— 那个接口要登录态，
-     * 任何参数组合都返空数组。而同一个页面渲染出来的 `__INITIAL_STATE__.rank.book_list`
-     * 是完整的，条件是 UA 为桌面版：移动 UA 拿到的是 `serverRendered:false` 空壳。
+     * `rank_version` 必须是 `floor(now/3600)*3600`，传 0 或旧值服务端返空表。
+     * 接口字段与页面 SSR 同名，所以两种取法共用 [rankBooks]。
      *
+     * 接口不可用（字段改名、返空）时退回页面 SSR，只是条数回到 10。
      * 书名/作者含私用区字符，用 [CharsetFontDecoder] 还原。
      */
     fun fanqieRank(
         rank: RankConfig.Rank,
         deadline: Long = System.currentTimeMillis() + PAGE_BUDGET_MS,
         decoder: CharsetFontDecoder? = null,
+    ): List<BookHit> {
+        // 空表时 decode 是恒等变换，所以拿不到字符表也不会把书名抹掉，只是带私用区字符。
+        val dec = decoder ?: EMPTY_DECODER
+        val viaApi = runCatching { fanqieRankApi(rank, deadline, dec) }.getOrNull()
+        if (!viaApi.isNullOrEmpty()) return viaApi
+        return fanqieRankSsr(rank, deadline, dec)
+    }
+
+    /** 分类榜走接口，一次 [FQ_RANK_LIMIT] 条。 */
+    private fun fanqieRankApi(
+        rank: RankConfig.Rank,
+        deadline: Long,
+        dec: CharsetFontDecoder,
+    ): List<BookHit> = retry(deadline) {
+        val g = if (rank.gender == RankConfig.Gender.FEMALE) 0 else 1
+        val rv = System.currentTimeMillis() / 3_600_000L * 3_600L
+        val url = "$FQ_HOST/api/rank/category/list?app_id=2503&rank_list_type=3&rankMold=1" +
+            "&offset=0&limit=$FQ_RANK_LIMIT&category_id=${rank.category}&gender=$g&rank_version=$rv"
+        val body = Http.fetch(
+            url, "GET", null, mapOf("Accept" to "application/json"),
+            referer = "$FQ_HOST/", timeoutMs = left(deadline),
+        ).body
+        // 主字段缺失视为接口变更，抛错让 retry 重试，别当成「今天没书」。
+        val ids = TinyJson.arrayFieldOrThrow(body, "data.book_list", "bookId")
+            ?: error("番茄分类榜接口字段变了（缺 data.book_list）")
+        rankBooks(
+            ids = ids,
+            names = TinyJson.arrayField(body, "data.book_list", "bookName"),
+            authors = TinyJson.arrayField(body, "data.book_list", "author"),
+            abstracts = TinyJson.arrayField(body, "data.book_list", "abstract"),
+            covers = TinyJson.arrayField(body, "data.book_list", "thumbUri"),
+            words = TinyJson.arrayField(body, "data.book_list", "wordNumber"),
+            pos = TinyJson.arrayField(body, "data.book_list", "currentPos"),
+            lastCh = TinyJson.arrayField(body, "data.book_list", "lastChapterTitle"),
+            dec = dec,
+        )
+    }
+
+    /**
+     * 分类榜走页面 SSR，固定 10 条。**只在接口不可用时用**。
+     *
+     * 页面里是 `...,"loading":true},"rank":{...}`，rank 前一字符是逗号，
+     * 不是合法 JSON 起点。补个 `{` 把它包成根对象，就能用嵌套路径了。
+     * 必须桌面 UA，移动 UA 拿到的是 `serverRendered:false` 空壳。
+     */
+    private fun fanqieRankSsr(
+        rank: RankConfig.Rank,
+        deadline: Long,
+        dec: CharsetFontDecoder,
     ): List<BookHit> = retry(deadline) {
         val g = if (rank.gender == RankConfig.Gender.FEMALE) 0 else 1
         val url = "$FQ_HOST/rank/${g}_${rank.rankType}_${rank.category}"
@@ -80,43 +133,53 @@ object RankSource {
             url, "GET", null, null, emptyMap(), UA, timeoutMs = left(deadline),
         ).let { String(it.bytes, Charsets.UTF_8) }
 
-        // 页面里是 `...,"loading":true},"rank":{...}`，rank 前一字符是逗号，
-        // 不是合法 JSON 起点。补个 `{` 把它包成根对象，就能用嵌套路径了。
         val at = html.indexOf("\"rank\":{")
         require(at >= 0) { "榜单页没吐 SSR 数据（UA 不是桌面版？）" }
         val body = "{" + html.substring(at)
-        // 空表时 decode 是恒等变换，所以拿不到字符表也不会把书名抹掉，只是带私用区字符。
-        val dec = decoder ?: EMPTY_DECODER
 
         fun field(k: String) = TinyJson.arrayField(body, "rank.book_list", k)
-        val ids = field("bookId")
-        val names = field("bookName")
-        val authors = field("author")
-        val abstracts = field("abstract")
-        val covers = field("thumbUri")
-        val words = field("wordNumber")
-        val pos = field("currentPos")
-        val lastCh = field("lastChapterTitle")
-
-        ids.mapIndexed { i, id ->
-            val word = words.getOrNull(i).orEmpty().toIntOrNull()
-            val p = pos.getOrNull(i).orEmpty()
-            BookHit(
-                bookId = id,
-                name = dec.decode(names.getOrNull(i) ?: ""),
-                author = dec.decode(authors.getOrNull(i) ?: ""),
-                abstractText = dec.decode(abstracts.getOrNull(i) ?: ""),
-                sourceName = "番茄",
-                cover = covers.getOrNull(i).orEmpty(),
-                extra = listOf(
-                    p.takeIf { it.isNotBlank() }?.let { "第${it}名" },
-                    word?.takeIf { it > 0 }?.let { "${it / 10_000}万字" },
-                    lastCh.getOrNull(i)?.takeIf { it.isNotBlank() }
-                        ?.let { dec.decode(it) },
-                ).filterNotNull().joinToString(" · "),
-            )
-        }.filter { it.name.isNotBlank() }
+        rankBooks(
+            ids = field("bookId"),
+            names = field("bookName"),
+            authors = field("author"),
+            abstracts = field("abstract"),
+            covers = field("thumbUri"),
+            words = field("wordNumber"),
+            pos = field("currentPos"),
+            lastCh = field("lastChapterTitle"),
+            dec = dec,
+        )
     }
+
+    /** 把并行取出的字段按位置拼成条目。两条取数路径共用，字段同名。 */
+    private fun rankBooks(
+        ids: List<String>,
+        names: List<String>,
+        authors: List<String>,
+        abstracts: List<String>,
+        covers: List<String>,
+        words: List<String>,
+        pos: List<String>,
+        lastCh: List<String>,
+        dec: CharsetFontDecoder,
+    ): List<BookHit> = ids.mapIndexed { i, id ->
+        val word = words.getOrNull(i).orEmpty().toIntOrNull()
+        val p = pos.getOrNull(i).orEmpty()
+        BookHit(
+            bookId = id,
+            name = dec.decode(names.getOrNull(i) ?: ""),
+            author = dec.decode(authors.getOrNull(i) ?: ""),
+            abstractText = dec.decode(abstracts.getOrNull(i) ?: ""),
+            sourceName = "番茄",
+            cover = covers.getOrNull(i).orEmpty(),
+            extra = listOf(
+                p.takeIf { it.isNotBlank() }?.let { "第${it}名" },
+                word?.takeIf { it > 0 }?.let { "${it / 10_000}万字" },
+                lastCh.getOrNull(i)?.takeIf { it.isNotBlank() }
+                    ?.let { dec.decode(it) },
+            ).filterNotNull().joinToString(" · "),
+        )
+    }.filter { it.name.isNotBlank() }
 
     /** 拿不到字符表时的空解码器（恒等变换）。 */
     private val EMPTY_DECODER = CharsetFontDecoder(emptyList())
@@ -230,9 +293,10 @@ object RankSource {
         val host = if (rank.gender == RankConfig.Gender.FEMALE) "m.qdmm.com" else "m.qidian.com"
         val board = RankConfig.qidianBoard(rank.board)!!
         val suffix = when {
-            rank.gender == RankConfig.Gender.MALE && board == "readindex" -> "catid${filter.categoryId}/"
+            // 书友榜多一段周期。其余男频榜只到 catid，实测对九个榜都有效。
             rank.gender == RankConfig.Gender.MALE && board == "newfans" ->
                 "catid${filter.categoryId}/${filter.period.path}/"
+            rank.gender == RankConfig.Gender.MALE -> "catid${filter.categoryId}/"
             else -> ""
         }
         return "https://$host/rank/$board/$suffix"

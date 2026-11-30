@@ -115,17 +115,24 @@ internal class ShelfRow(
  */
 internal fun MainActivity.shelfRows(): List<ShelfRow> {
     ensureShelfMigration()
-    return shelfStore().books().map { book ->
+    val rows = shelfStore().books().map { book ->
         val info = book.info
         val job = matchingBookJob(info)
             ?: BookJob(info.bookId, info.name, info.author, info.chapters)
         ShelfRow(job, book.sourceName.ifBlank {
             if (LocalImport.isLocal(info.bookId)) "本地" else "在线"
         }, job.updatedAt.takeIf { it > 0 } ?: book.addedAt, shelfNewCount(info.bookId), book)
-    }.sortedWith { a, b ->
+    }
+    // 上次阅读时间只算一次。以前放在比较器里：n log n 次比较 × 2 次读偏好，
+    // 而每次读偏好都可能触发一次全库扫描。
+    val lastRead = rows.associateWith { row ->
+        val j = row.job
+        readTime(BookInfo(j.bookId, j.name, j.author, j.chapters))
+    }
+    return rows.sortedWith { a, b ->
         val c = shelfCompare(
-            ShelfSortKey(a.job.name, a.job.author, a.updatedAt, readTime(BookInfo(a.job.bookId, a.job.name, a.job.author, a.job.chapters))),
-            ShelfSortKey(b.job.name, b.job.author, b.updatedAt, readTime(BookInfo(b.job.bookId, b.job.name, b.job.author, b.job.chapters))), ShelfUi.sort)
+            ShelfSortKey(a.job.name, a.job.author, a.updatedAt, lastRead[a] ?: 0L),
+            ShelfSortKey(b.job.name, b.job.author, b.updatedAt, lastRead[b] ?: 0L), ShelfUi.sort)
         if (ShelfUi.sortDesc) -c else c
     }
 }

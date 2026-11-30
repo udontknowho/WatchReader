@@ -2379,6 +2379,9 @@ internal fun MainActivity.preview(
     },
 ) {
     val ch = info.chapters.getOrNull(index) ?: return
+    // 点书总耗时的起点。冷启动慢的问题只能靠这条线判断卡在哪一段，
+    // 手表连不了 adb，日志页是唯一出口。
+    val openT0 = System.currentTimeMillis()
     // 等待期间保留旧页回调；失败后旧页仍可操作。
     // 换章不清屏（legado 是旧页一直画着、新页就绪后当帧换窗口，
     // `feature/reader/ReaderCanvasSurface.kt:607-636` 的 pendingPageWindow）：
@@ -2450,6 +2453,8 @@ internal fun MainActivity.preview(
             // 本地已有正文时那条链路一次都用不上。
             val localText = readLocalChapter(info, ch)
             if (localText != null) {
+                com.watchdl.core.DevLog.log("Open",
+                    "《${info.name}》第${index + 1}章 本地命中 ${System.currentTimeMillis() - openT0}ms")
                 postAlive(owner) {
                     if (token != ReaderUi.pageToken) return@postAlive
                     clearRequest()
@@ -2457,8 +2462,17 @@ internal fun MainActivity.preview(
                 }
                 return@thread
             }
+            // 源解析与取正文分开计时：冷启动时前者要解包 + 解析源库 + 设备注册，
+            // 后者才是网络。混成一条数就看不出该优化哪头。
+            val srcT0 = System.currentTimeMillis()
             val source = src ?: if (LocalImport.isLocal(info.bookId)) null else sourceForBook(info)
+            val srcCost = System.currentTimeMillis() - srcT0
+            val loadT0 = System.currentTimeMillis()
             val text = loadOpening(info, ch, source)
+            com.watchdl.core.DevLog.log("Open",
+                "《${info.name}》第${index + 1}章 走源 ${System.currentTimeMillis() - openT0}ms" +
+                    "（源 ${srcCost}ms，正文 ${System.currentTimeMillis() - loadT0}ms，" +
+                    "${source?.javaClass?.simpleName ?: "无源"}）")
             postAlive(owner) {
                 if (token != ReaderUi.pageToken) return@postAlive
                 clearRequest()
