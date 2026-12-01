@@ -273,13 +273,15 @@ object RankSource {
     class QidianSession internal constructor(
         private val cookie: String,
         private val csrf: String,
+        /** 分页接口名，如 `yuepiao` / `readIndex`。由首屏 `routeParams.pageType` 推导。 */
+        private val api: String,
         private val params: Map<String, String>,
     ) {
         internal fun headers(referer: String) = mapOf("Cookie" to cookie,
             "Accept" to "application/json", "Referer" to referer)
         internal fun requestUrl(page: Int): String {
             fun enc(value: String) = java.net.URLEncoder.encode(value, "UTF-8")
-            return "https://m.qidian.com/webcommon/rank/yuepiaolist?" +
+            return "https://m.qidian.com/webcommon/rank/${api}list?" +
                 (mapOf("gender" to "male", "pageNum" to page.toString()) + params +
                     ("_csrfToken" to csrf)).entries.joinToString("&") { "${enc(it.key)}=${enc(it.value)}" }
         }
@@ -384,12 +386,18 @@ object RankSource {
     }
 
     private fun qidianSession(context: String, data: String, url: String, setCookie: String): QidianSession? {
-        // 证据只覆盖男频月票榜。接口名不从任意榜名推导，女频不泛化。
-        if (url != "https://m.qidian.com/rank/yuepiao/" ||
-            TinyJson.path(context, "routeParams.pageType") != "yuepiao" ||
-            TinyJson.path(context, "routeParams.gender") != "male" ||
-            TinyJson.path(data, "gender") != "male" ||
-            TinyJson.path(data, "pageNum") != "1") return null
+        // 2026-12-01 实测：九个男频榜共用 `/webcommon/rank/{api}list` 分页接口，
+        // 接口名 = 首屏 `routeParams.pageType`（readindex 例外，接口拼作 readIndex）。
+        // 每页 20 条，`isLast=0` 时持续可翻；catId / yearmonth / rankPeriod 原样回传即可。
+        // 女频 m.qdmm.com 全站被 WAF 拦（202 + probe.js），拿不到 pageContext，自然进不来。
+        if (!url.startsWith("https://m.qidian.com/rank/")) return null
+        if (TinyJson.path(context, "routeParams.gender") != "male") return null
+        if (TinyJson.path(data, "gender") != "male") return null
+        if (TinyJson.path(data, "pageNum") != "1") return null
+        val pageType = TinyJson.path(context, "routeParams.pageType").orEmpty()
+        // 白名单：接口名是从页面类型拼出来的，不校验就能拼出任意路径。
+        if (pageType !in QIDIAN_PAGE_TYPES) return null
+        val api = if (pageType == "readindex") "readIndex" else pageType
         val cookies = Regex("(?:^|,\\s*)([A-Za-z0-9_!#$%&'*+.^`|~-]+)=([^;,\\r\\n]*)")
             .findAll(setCookie).associate { it.groupValues[1] to it.groupValues[2] }
         val csrf = cookies["_csrfToken"]?.takeIf { it.isNotBlank() } ?: return null
@@ -397,17 +405,24 @@ object RankSource {
         val selected = linkedMapOf<String, String>()
         for (filter in TinyJson.objectItems(filters)) {
             val key = TinyJson.path(filter, "key") ?: return null
-            if (key !in setOf("catId", "yearmonth") || key in selected) return null
+            if (key !in QIDIAN_FILTER_KEYS || key in selected) return null
             val index = TinyJson.path(filter, "selectedIndex")?.toIntOrNull() ?: return null
             val items = TinyJson.field(filter, "items") ?: return null
             val item = TinyJson.objectItems(items).getOrNull(index) ?: return null
             selected[key] = TinyJson.path(item, "value") ?: return null
         }
-        // UI 暂未开放月票分类与月份，只接受官网当前全站默认选择。
-        if (selected.keys != setOf("catId", "yearmonth") || selected["catId"] != "-1" ||
-            !Regex("\\d{6}").matches(selected["yearmonth"].orEmpty())) return null
-        return QidianSession(cookies.entries.joinToString("; ") { "${it.key}=${it.value}" }, csrf, selected)
+        if (selected.isEmpty()) return null
+        return QidianSession(cookies.entries.joinToString("; ") { "${it.key}=${it.value}" }, csrf, api, selected)
     }
+
+    /** 已确认可翻页的男频榜（对应 `routeParams.pageType`）。 */
+    private val QIDIAN_PAGE_TYPES = setOf(
+        "yuepiao", "hotsales", "readindex", "newfans", "rec",
+        "update", "sign", "newbook", "newauthor",
+    )
+
+    /** 首屏 `filters` 里出现过的筛选维度，全部原样回传。 */
+    private val QIDIAN_FILTER_KEYS = setOf("catId", "yearmonth", "rankPeriod")
 
     private fun qidianIsLast(data: String): Boolean? = when (TinyJson.path(data, "isLast")) {
         "1", "true" -> true; "0", "false" -> false; else -> null

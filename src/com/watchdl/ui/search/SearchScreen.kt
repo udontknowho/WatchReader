@@ -714,6 +714,15 @@ private object RankUiSession {
     val snapshots = LinkedHashMap<String, Screen.Discover>()
 }
 
+/**
+ * 起点榜一次拉几页。每页 20 条，三页 = 60 条。
+ *
+ * 起点 SSR 只给 20 条，后续必须走 `/webcommon/rank/{api}list`。一页一拉的话
+ * 200 条要点九次「加载更多」，手表上没人愿意点。三页是屏数与等待的折中：
+ * 多两个 RTT，换成开屏就有 60 条。
+ */
+private const val QIDIAN_PAGES_PER_LOAD = 3
+
 private fun MainActivity.availableRanks(): List<RankConfig.Rank> =
     rankCache ?: RankConfig.local(java.io.File(filesDir, "sources")).also { rankCache = it }
 
@@ -910,9 +919,22 @@ private fun MainActivity.requestRank(state: Screen.Discover, more: Boolean = fal
     showDiscoverSnapshot(loading)
     bg(loading, {
         if (rank.kind == RankConfig.Kind.QIDIAN) {
-            val page = if (more) RankSource.qidianNext(state.qidianPage!!)
-                else RankSource.qidian(rank, state.filter)
-            return@bg page.books to page
+            // 首屏与「加载更多」都一次拉三页（60 条）。
+            // 起点每页固定 20 条，一页一拉的话 200 条要点九次，手表上没人愿意点。
+            // 后续页失败不影响已经拿到的结果：只把 canLoadMore 收掉，用户能重试。
+            var page = if (more) RankSource.qidianNext(state.qidianPage!!)
+                       else RankSource.qidian(rank, state.filter)
+            val books = page.books.toMutableList()
+            var guard = 1
+            while (page.canLoadMore && guard++ < QIDIAN_PAGES_PER_LOAD) {
+                page = try {
+                    RankSource.qidianNext(page)
+                } catch (e: Exception) {
+                    break
+                }
+                books += page.books
+            }
+            return@bg books to page
         }
         val decoder = runCatching {
             // 首次进发现页未必执行过 extractAssets；直接读包内 UTF-16 表，不写私有目录。

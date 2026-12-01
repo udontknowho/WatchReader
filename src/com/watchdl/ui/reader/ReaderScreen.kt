@@ -1548,7 +1548,8 @@ internal fun MainActivity.showReader(
     val next = chapterArrow("下一章", true) {
         // 视口章的下一章。不能用窗口末章（`win.lastOrNull().ch`）：窗口会预填到 +3 章，
         // 拿它 +1 就是「一下跳 4 章」。
-        nextChapter(info, vpChapter() + 1)
+        // 这里不能再 +1：[nextChapter] 内部自己加一，两边都加就是跨两章。
+        nextChapter(info, vpChapter())
     }
     if (index >= total - 1) { next.alpha = 0.35f; next.isClickable = false }
     foot.addView(next, LinearLayout.LayoutParams(Md3.dp(this, 28), Md3.dp(this, 28)))
@@ -2259,21 +2260,33 @@ private fun MainActivity.loadOpening(
  * 本地有正文时上面那条链路一次都用不上，所以先单独走一遍只读本地的捷径。
  */
 private fun MainActivity.readLocalChapter(info: BookInfo, ch: ChapterRef): String? {
-    if (matchingBookJob(info) == null) return null
-    val line = jobsStore().readChapter(info.bookId, ch.itemId) ?: return null
-    val html = TinyJson.path(line, "content") ?: return null
-    if (html.isBlank()) return null
-    // 替换规则照旧应用：本地正文也可能被规则改过。
-    return applyChapterRules(info, bodyText(html, LocalImport.isLocal(info.bookId)))
+    if (matchingBookJob(info) != null) {
+        val line = jobsStore().readChapter(info.bookId, ch.itemId)
+        val html = line?.let { TinyJson.path(it, "content") }
+        if (!html.isNullOrBlank()) {
+            // 替换规则照旧应用：本地正文也可能被规则改过。
+            return applyChapterRules(info, bodyText(html, LocalImport.isLocal(info.bookId)))
+        }
+    }
+    // 在线书：最近读过的几章落在磁盘缓存里。
+    // 命中就不用解包书源、不用联网 —— 冷启动点书慢就慢在那条链路上。
+    val cached = chapterDisk.get(info.bookId, ch.itemId) ?: return null
+    return applyChapterRules(info, cached)
 }
 
 private fun MainActivity.readChapterText(info: BookInfo, ch: ChapterRef, src: BookSource?): String {
     val line = if (matchingBookJob(info) != null) jobsStore().readChapter(info.bookId, ch.itemId) else null
     val localHtml = line?.let { TinyJson.path(it, "content") }
     // 本地书缺章不联网：返回空串，拼接块自然跳过。
-    val html = localHtml ?: if (LocalImport.isLocal(info.bookId)) error("这一章没有正文，导入时丢了")
-                          else (src ?: sourceForBook(info) ?: error("原书源不可用，且本章没有缓存，请换源")).content(ch.itemId, info.bookId)
-    return bodyText(html, LocalImport.isLocal(info.bookId))
+    if (localHtml != null) return bodyText(localHtml, LocalImport.isLocal(info.bookId))
+    if (LocalImport.isLocal(info.bookId)) error("这一章没有正文，导入时丢了")
+    // 磁盘缓存先于联网：退出后再进来，前三章不该再拉一次网络。
+    chapterDisk.get(info.bookId, ch.itemId)?.let { return it }
+    val html = (src ?: sourceForBook(info) ?: error("原书源不可用，且本章没有缓存，请换源"))
+        .content(ch.itemId, info.bookId)
+    val text = bodyText(html, false)
+    chapterDisk.put(info.bookId, ch.itemId, text)
+    return text
 }
 
 private fun applyChapterRules(info: BookInfo, raw: String): String =

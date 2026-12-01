@@ -439,9 +439,9 @@ class MainActivity : Activity() {
     /**
      * 表冠灵敏度：每格位移（px）。表冠一格系统只给 1 个单位，必须放大才看得出。
      *
-     * 默认每格 8 px，最大 10 px；旧存档在读取时统一夹取。
+     * 默认每格 2 px，最大 10 px；旧存档在读取时统一夹取。
      */
-    internal var crownStep = 8f
+    internal var crownStep = 2f
 
     /** 表冠跟手时长（ms）。越短越跟手，太短会抖。 */
     internal var crownGlide = 50
@@ -513,8 +513,14 @@ class MainActivity : Activity() {
         readerSize = p.getFloat("size", Md3.FS_READ)
         readerSpacing = p.getFloat("spacing", 1.75f)
         readerBackground = Md3.surface
-        // 旧档包括原默认 12 px，统一夹回 0–10 px。
-        crownStep = p.getFloat("crownStep", 8f).coerceIn(CROWN_STEP_MIN, CROWN_STEP_MAX)
+        // 旧档包括原默认 12 px、8 px，统一夹回 0–10 px。
+        // 1.6.3.3：默认从 8 px 降到 2 px。旧档里恰好等于旧默认 8 的视为没改过，
+        // 一次性重置为 2；标记写过一次就不再动，用户之后自己改回 8 能保住。
+        val step = p.getFloat("crownStep", 2f)
+        val migrated = p.getBoolean("crownStepV2", false)
+        crownStep = (if (!migrated && step == 8f) 2f else step)
+            .coerceIn(CROWN_STEP_MIN, CROWN_STEP_MAX)
+        if (!migrated) p.edit().putBoolean("crownStepV2", true).apply()
         crownGlide = p.getInt("crownGlide", 50).coerceIn(0, 200)
     }
 
@@ -2546,6 +2552,15 @@ class MainActivity : Activity() {
     }
 
     internal fun jobsDir(): File = File(filesDir, "books").apply { mkdirs() }
+
+    /**
+     * 最近读过的几章正文。冷启动与进程被杀后的兵家必争之地。
+     *
+     * 不放进 jobsDir：那里每个子目录都会被当成一个下载作业。
+     */
+    internal val chapterDisk: ChapterDiskCache by lazy {
+        ChapterDiskCache(File(filesDir, "read-cache"))
+    }
 
     /** 导出目录。**不能放进 jobsDir** —— 它会被当成一个下载作业。 */
     internal fun exportDir(): File = File(filesDir, "export").apply { mkdirs() }

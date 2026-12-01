@@ -69,13 +69,27 @@ fun main(args: Array<String>) {
     }
     // 假 Cookie 专用于离线契约，不包含抓取会话。
     val qdUrl = "https://m.qidian.com/rank/yuepiao/"
-    fun monthly(month: String = "203101", gender: String = "male", extra: String = "") = """<script id="vite-plugin-ssr_pageContext">{"pageContext":{"routeParams":{"pageType":"yuepiao","gender":"$gender"},"pageProps":{"pageData":{"gender":"$gender","pageNum":1,"isLast":0,"total":1000,"records":[{"bid":"1","bName":"甲"}],"filters":[{"key":"catId","selectedIndex":0,"items":[{"value":-1}]},{"key":"yearmonth","selectedIndex":1,"items":[{"value":"199901"},{"value":"$month"}]}]$extra}}}}</script>"""
+    fun monthly(month: String = "203101", gender: String = "male", pageType: String = "yuepiao", extra: String = "") = """<script id="vite-plugin-ssr_pageContext">{"pageContext":{"routeParams":{"pageType":"$pageType","gender":"$gender"},"pageProps":{"pageData":{"gender":"$gender","pageNum":1,"isLast":0,"total":1000,"records":[{"bid":"1","bName":"甲"}],"filters":[{"key":"catId","selectedIndex":0,"items":[{"value":-1}]},{"key":"yearmonth","selectedIndex":1,"items":[{"value":"199901"},{"value":"$month"}]}]$extra}}}}</script>"""
     val fakeCookie = "other=one; Path=/; Expires=Wed, 01 Jan 2031 00:00:00 GMT, _csrfToken=offline-token; Path=/; HttpOnly"
     val first = S.parseQidianPage(monthly(), qdUrl, fakeCookie)
     verify("月票有效匿名会话可翻页", first.canLoadMore && first.pageNum == 1 && first.session != null)
     verify("无Cookie不开放分页", !S.parseQidianPage(monthly(), qdUrl).canLoadMore)
     verify("女频不泛化分页", !S.parseQidianPage(monthly(gender = "female"), "https://m.qdmm.com/rank/yuepiao/", fakeCookie).canLoadMore)
-    verify("其他榜不泛化分页", !S.parseQidianPage(monthly(), "https://m.qidian.com/rank/readindex/", fakeCookie).canLoadMore)
+    // 2026-12-01 实测：九个男频榜都能翻页，接口名 = pageType（readindex 拼作 readIndex）。
+    verify("阅读榜同样可翻页", S.parseQidianPage(monthly(pageType = "readindex"),
+        "https://m.qidian.com/rank/readindex/", fakeCookie).let {
+        it.canLoadMore && it.session!!.requestUrl(2).contains("/webcommon/rank/readIndexlist?")
+    })
+    verify("畅销榜接口名直取", S.parseQidianPage(monthly(pageType = "hotsales"),
+        "https://m.qidian.com/rank/hotsales/", fakeCookie).let {
+        it.canLoadMore && it.session!!.requestUrl(2).contains("/webcommon/rank/hotsaleslist?")
+    })
+    verify("非白名单榜不建会话", !S.parseQidianPage(monthly(pageType = "nosuch"),
+        "https://m.qidian.com/rank/nosuch/", fakeCookie).canLoadMore)
+    // filters 里多出来的维度原样回传：书友榜的 rankPeriod 不能丢，否则翻页会跳回默认周榜。
+    val fansHtml = """<script id="vite-plugin-ssr_pageContext">{"pageContext":{"routeParams":{"pageType":"newfans","gender":"male"},"pageProps":{"pageData":{"gender":"male","pageNum":1,"isLast":0,"total":500,"records":[{"bid":"1","bName":"甲"}],"filters":[{"key":"catId","selectedIndex":0,"items":[{"value":-1}]},{"key":"rankPeriod","selectedIndex":1,"items":[{"value":3},{"value":2}]}]}}}}</script>"""
+    val fansPage = S.parseQidianPage(fansHtml, "https://m.qidian.com/rank/newfans/", fakeCookie)
+    verify("书友榜翻页带上周期", fansPage.canLoadMore && fansPage.session!!.requestUrl(2).contains("rankPeriod=2"))
     verify("月份读取官网选中项", first.session!!.requestUrl(2).contains("yearmonth=203101"))
     verify("换月份不硬编码", S.parseQidianPage(monthly("203102"), qdUrl, fakeCookie).session!!.requestUrl(2).contains("yearmonth=203102"))
     verify("Cookie不参与快照字符串", !first.toString().contains("offline-token"))
