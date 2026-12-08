@@ -5,6 +5,7 @@ import android.view.ViewGroup
 import android.widget.LinearLayout
 import android.widget.TextView
 import com.watchdl.MainActivity
+import com.watchdl.DownloadService
 import com.watchdl.core.*
 import com.watchdl.ui.reader.preview
 import com.watchdl.ui.reader.ReaderUi
@@ -185,11 +186,18 @@ internal fun MainActivity.showDetail(info: BookInfo, src: BookSource? = null) {
                     .onFailure { toast("收藏失败：${it.message}") }
             }
         }
+    // 另一本正在下载时，下载卡不能还写「下载免费章」—— 点下去只是排队，
+    // 文案先说实话，否则用户以为点了就开始跑。（排队动作本身在 startDownload 里。）
+    val otherRunning = DownloadService.runningBookId?.let { it != info.bookId } == true
     val acts = listOf(
         // legado 的目录卡图标是 FormatListBulleted，我们对应 `list`。
         ActCard("list", "查看目录", "查看目录") { detailOpenToc(info, src) },
         ActCard("swap", "换源", "换源") { rememberReturn(); showSwap(info, src) },
-        ActCard("download", "下载免费章", "下载免费章节") {
+        ActCard(
+            "download",
+            if (otherRunning) "加入队列" else "下载免费章",
+            if (otherRunning) "另一本下载中，这本排在其后" else "下载免费章节",
+        ) {
             if (info.chapters.isEmpty()) detailOpenToc(info, src) else { rememberReturn(); startDownload(info) }
         },
     )

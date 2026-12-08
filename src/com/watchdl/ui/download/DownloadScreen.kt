@@ -80,7 +80,8 @@ private fun MainActivity.downloadActions(job: BookJob) {
             .onFailure { toast("收藏保存失败：${it.message}") }
     }
     if (running) {
-        items += "暂停下载" to { DownloadService.cancel(this); toast("已请求暂停，稍后可续传"); showDownloads(true) }
+        // 暂停（而不是全部停止）：队列里排着的书得留着，否则用户排的五本书一按就没了。
+        items += "暂停下载" to { DownloadService.cancel(this); toast("已请求暂停，队列保留"); showDownloads(true) }
         items += "查看进度" to { rememberReturn(); showProgress(info) }
     } else if (!job.isFinished) {
         items += "继续下载" to {
@@ -95,6 +96,7 @@ private fun MainActivity.downloadActions(job: BookJob) {
     if (queue.items().any { it.bookId == job.bookId }) items += "移出等待队列" to { queue.remove(job.bookId); showDownloads(true) }
     items += "取消任务" to {
         queue.remove(job.bookId)
+        // 取消这本书：队列里可能还排着别的书，不能连带作废，所以用 cancel 而不是 cancelAll。
         if (running) DownloadService.cancel(this)
         if (!running) {
             jobsStore().readJob(job.bookId)?.let { raw ->

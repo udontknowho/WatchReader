@@ -96,6 +96,8 @@ class DownloadService : Service() {
         const val EXTRA_TITLE = "title"
         /** 非空表示本次是被熔断停下的，界面要把原因说出来（P0-3-a）。 */
         const val EXTRA_ABORT = "abort"
+        /** 取消时是否连带把队列作废。默认**不作废** —— 见 [ACTION_CANCEL] 的说明。 */
+        const val EXTRA_DROP_QUEUE = "dropQueue"
         const val EXTRA_FINISHED = "finished"
 
         fun start(
@@ -122,8 +124,25 @@ class DownloadService : Service() {
             ctx.startForegroundService(i)
         }
 
+        /**
+         * 停当前这本，队列（如果还有等待的书）保留。
+         * 通知栏上的「取消」走这个：用户在通知上点取消，指的总不是队的全部。
+         */
         fun cancel(ctx: Context) {
             ctx.startService(Intent(ctx, DownloadService::class.java).apply { action = ACTION_CANCEL })
+        }
+
+        /**
+         * 停整队：当前这本停掉，等待里的也一并作废。
+         * 用户点「全部停止」才用这个，别拿它当普通暂停。
+         */
+        fun cancelAll(ctx: Context) {
+            ctx.startService(
+                Intent(ctx, DownloadService::class.java).apply {
+                    action = ACTION_CANCEL
+                    putExtra(EXTRA_DROP_QUEUE, true)
+                }
+            )
         }
 
         /** 队列文件。服务与缓存页两边都用这一个名字。 */
@@ -206,9 +225,14 @@ class DownloadService : Service() {
                     }
                 }
                 worker.get()?.interrupt()
-                // 取消连带把队列作废：用户点「全部停止」是要停整队，
-                // 不是停一本然后自己一本一本冒出来。
-                runCatching { queueOf(filesDir).clear() }
+                // 取消默认**不**动队列。以前这里无条件 clear()：用户排了五本书，
+                // 在下载页点一下「暂停下载」五本就全没了，而且无声。
+                // 缓存页的 pauseCacheBook / deleteCacheBook 早用「先存 rest 再回填」绕开了，
+                // 下载页与通知栏没绕——队列从空变成常用之后就掩盖不住了。
+                // 现在只有明确要「停整队」的调用方（cancelAll）才作废队列。
+                if (intent.getBooleanExtra(EXTRA_DROP_QUEUE, false)) {
+                    runCatching { queueOf(filesDir).clear() }
+                }
                 // S14：没有工作线程时直接退出，但两个「正在跑哪本」的状态要一起清，
                 // 否则界面读 runningBookId 会一直以为后台还在跑，
                 // 「继续下载」按钮点了永远走不到真正启动。
@@ -244,7 +268,9 @@ class DownloadService : Service() {
                     if (chapters.isEmpty()) {
                         // 目录丢了的作业排在队头会把整队卡住，直接跳过，剩下的留给下一次收尾继续。
                         notify(buildNotification("跳过《${next.name}》：目录不在了", 0, 0, 0, false))
-                        stopForegroundAndSelf()
+                        // 与 finishJob 同一个理由：这段读盘期间用户可能已经点了单本下载，
+                        // worker 被占上时停服会连带 interrupt 掉新作业。
+                        if (!synchronized(slotLock) { worker.get() != null }) stopForegroundAndSelf()
                         return@Thread
                     }
                     synchronized(slotLock) {
@@ -406,7 +432,14 @@ class DownloadService : Service() {
             }
             val item = picked
             if (item == null || cancelFlag.get()) {
-                stopForegroundAndSelf()
+                // 队列空了不等于该停服：从 `finishJob` 置 worker=null 到这里，
+                // 有一段空档。用户正好在这期间点了单本下载，ACTION_START 会拿到
+                // slotLock、看到 worker==null，于是 launch 了一本新作业。
+                // 这里若无条件 stopSelf，onDestroy 会把 cancelFlag 置真并 interrupt，
+                // 新作业刚开跑就被当成「取消」掐死 —— 用户看到「准备下载」然后什么都没发生。
+                // 所以要让位：worker 非 null 说明槽位已被占，什么都不停。
+                val busy = synchronized(slotLock) { worker.get() != null }
+                if (!busy) stopForegroundAndSelf()
                 return@Thread
             }
             android.os.Handler(mainLooper).post {
@@ -419,6 +452,10 @@ class DownloadService : Service() {
                     // 空档里用户点了单本下载：这本排回队尾，不让它凭空消失。
                     if (worker.get() != null) {
                         runCatching { queueOf(filesDir).enqueue(listOf(item)) }
+                        // 排回队里就没人接着跑了：新作业跑完还是会进 finishJob，
+                        // 那条路会再 pop 一次，所以这里不必额外唤醒。
+                        // 但通知必须改成「未结束」，否则前台通知停在「准备下一本…」。
+                        notify(buildNotification("下载任务尚未结束", 0, 0, 0, true))
                     } else {
                         startForeground(NOTIFY_ID, buildNotification("准备下载：${item.name}", 0, 0, 0, true))
                         launch(BookInfo(item.bookId, item.name, item.author, chapters), true, null)

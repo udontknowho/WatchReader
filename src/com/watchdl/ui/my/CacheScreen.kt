@@ -229,7 +229,8 @@ private fun MainActivity.addCacheQueueBar(rows: List<CacheUsage>) {
     if (!running && missing.isEmpty() && queued == 0) return
     if (running) {
         bar.addView(barButton("全部停止", "tonal") {
-            DownloadService.cancel(this)
+            // 这里是字面上的「全部」：当前这本停掉，队列里等着的也作废。
+            DownloadService.cancelAll(this)
             toast("已要求停止，队列一并清空")
             // 服务先落盘再收工，过一会儿回来把按钮换回「全部开始」。
             thread {
@@ -618,7 +619,9 @@ private fun MainActivity.cacheChapterRow(
 private fun MainActivity.downloadChapter(u: CacheUsage, index: Int) {
     val running = DownloadService.runningBookId
     if (running != null && running != u.bookId) {
-        toast("正在下载另一本，等它下完再试")
+        // 单章指定下标只能由 ACTION_START 跑，进不了整本队列（队列只存身份，不带 indexes）。
+        // 所以这里仍要拒绝，但把话说清楚：不是「不让下」，是这个入口只接当前这本。
+        toast("另一本正在下载，单章补下要等它下完")
         return
     }
     val job = Downloader.restoreLight(jobsStore(), u.bookId)

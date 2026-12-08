@@ -1776,9 +1776,42 @@ class MainActivity : Activity() {
         // 现在只看服务端的真实状态，进程被回收也不会残留。
         val running = DownloadService.runningBookId
         if (running != null) {
-            // 已经在下**另一本**：不能悄悄排队，也不能假装开始了，
-            // 更不能把这本书的进度屏顶出来（会显示别的书的章数）。
-            if (running != info.bookId) { toast("正在下载另一本，请稍候"); return }
+            // 已经在下**另一本**：排进队列，等当前这本下完自动接着跑。
+            // 以前这里直接 toast 拒绝，用户的判词是「点一本就加到下载列表里不行吗」。
+            // 队列本身早就有（DownloadQueue + finishJob 收尾取队头），只是入口没往里放。
+            // 不能把这本书的进度屏顶出来 —— 那会显示别的书的章数。
+            if (running != info.bookId) {
+                // 目录必须先落盘：队列里下一本的章表是从 job.json 读的（见 DownloadService.finishJob）。
+                // 只存了身份而目录不在盘上，轮到它时会被当成「目录丢了的作业」直接跳过。
+                if (info.chapters.isEmpty()) {
+                    toast("这本书还没取到目录，先去书页取一次")
+                    return
+                }
+                val saved = runCatching { Downloader.saveCatalog(jobsStore(), info) }.isSuccess
+                // saveCatalog 已存在时早退：job.json 在盘上但 chapters 可能为空（以前下过一半的残骸）。
+                // 那时入队等于白排 —— 轮到时 restore().chapters 为空，条目被 pop 掉即消失，还无声。
+                val ok = saved && (Downloader.restore(jobsStore(), info.bookId)?.chapters?.isNotEmpty() == true)
+                if (!ok) {
+                    toast("目录保存失败，没能加入队列")
+                    return
+                }
+                val q = DownloadService.queueOf(filesDir)
+                val already = q.items().any { it.bookId == info.bookId }
+                val n = q.enqueue(listOf(QueueItem(info.bookId, info.name, info.author)))
+                toast(
+                    if (already) "已在下载队列里（共 $n 本等待）"
+                    else "已加入下载队列（共 $n 本等待），当前这本下完接着下"
+                )
+                // 不能在这里 showDownloads()：调用方（详情页）已经 rememberReturn() 压过栈，
+                // 强行切屏后按返回会走 showShelf()，那本压着的详情永远没人消费，
+                // 之后任何 goBackToPrevious() 都会跳到不相干的详情页。
+                //
+                // 写入只检查 runningBookId 不够：从读到它非 null 到这里落盘之间，
+                // 作业可能已经收尾并 pop 到空，那样这本就永远没人取。所以再复核一次，
+                // 发现已经没有作业在跑就主动叫醒服务。
+                if (DownloadService.runningBookId == null) DownloadService.startQueue(this)
+                return
+            }
             showProgress(info)
             return
         }

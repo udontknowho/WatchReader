@@ -17,8 +17,28 @@ data class QueueItem(val bookId: String, val name: String, val author: String)
  */
 class DownloadQueue(private val file: File) {
 
+    /**
+     * 读-改-写锁。
+     *
+     * `items() → 改 → save()` 三步没有原子性，而写方有三个：主线程入队
+     * （[com.watchdl.MainActivity.startDownload]）、服务后台线程 `pop`
+     * （[com.watchdl.DownloadService.finishJob]）、缓存页后台线程回填。
+     * 没有锁时后写者胜：A 下完的瞬间用户点入队，`pop` 读到 [B] 并 save([])，
+     * 主线程读到 [B] 并 save([B,C]) —— C 凭空消失，而用户已经收到「已加入队列」。
+     * 反向覆盖则把已出队、正在跑的书写回队里，下完再白跑一遍全书。
+     *
+     * 锁是进程级的静态锁：每个 [DownloadQueue] 实例各自 new 一把没用，
+     * 同一个 queue.json 在不同调用点会拿到不同实例。
+     */
+    private companion object {
+        private val LOCK = Any()
+    }
+
     /** 队列内容。文件不存在、读坏、字段缺失一律当空队 —— 队列出错不该拦住下载。 */
-    fun items(): List<QueueItem> {
+    fun items(): List<QueueItem> = synchronized(LOCK) { readItems() }
+
+    /** 不带锁的读。只在已持有 [LOCK] 的内部方法里用，避免重入时读到自己刚写的半成品。 */
+    private fun readItems(): List<QueueItem> {
         val raw = runCatching { file.takeIf { it.isFile }?.readText() }.getOrNull()
             ?: return emptyList()
         return TinyJson.objects(raw, "items").mapNotNull { o ->
@@ -31,11 +51,11 @@ class DownloadQueue(private val file: File) {
      * 剔除一本。整本删除时调用：书都没了还留着队里那条，轮到它时又下一遂。
      * 返回剔除后队列长度；书不在队里等于什么都没做。
      */
-    fun remove(bookId: String): Int {
-        val list = items()
+    fun remove(bookId: String): Int = synchronized(LOCK) {
+        val list = readItems()
         val left = list.filterNot { it.bookId == bookId }
         if (left.size != list.size) save(left)
-        return left.size
+        left.size
     }
 
     /**
@@ -44,25 +64,26 @@ class DownloadQueue(private val file: File) {
      * 已在队里的书不重复排：用户再点一次「全部开始」不该把同一本排两遍，
      * 否则一本下完还排着一份，白跑一遍全书。
      */
-    fun enqueue(items: List<QueueItem>): Int {
-        val merged = ArrayList(this.items())
+    fun enqueue(items: List<QueueItem>): Int = synchronized(LOCK) {
+        val merged = ArrayList(readItems())
         val have = merged.mapTo(HashSet()) { it.bookId }
         for (i in items) if (have.add(i.bookId)) merged.add(i)
         save(merged)
-        return merged.size
+        merged.size
     }
 
     /** 取队头并出队。空队返回 null。 */
-    fun pop(): QueueItem? {
-        val list = items()
-        if (list.isEmpty()) return null
+    fun pop(): QueueItem? = synchronized(LOCK) {
+        val list = readItems()
+        if (list.isEmpty()) return@synchronized null
         save(list.drop(1))
-        return list.first()
+        list.first()
     }
 
-    fun clear() {
+    fun clear() = synchronized(LOCK) {
         runCatching { file.delete() }
         runCatching { File(file.parentFile, file.name + ".tmp").delete() }
+        Unit
     }
 
     /** 原子写：先 tmp 再 rename，跟 job.json 同一个理由（中途断电不留半截文件）。 */
